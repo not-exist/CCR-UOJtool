@@ -1,4 +1,4 @@
-# Dependabot 版本更新：每周检查一次依赖。
+# Dependabot 版本更新：按各 ecosystem 的 schedule 定期检查依赖。
 # minor+patch 分组出 PR 降低噪音；major 单独出 PR 便于逐条审查。
 #
 # 注：本文件不会被 Dependabot 自己升级；升级的是各 workflow 里引用的 action 版本。
@@ -24,7 +24,10 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/src-tauri"
     schedule:
-      interval: "weekly"
+      # cargo-deny uses RustSec advisories, which may be published before GitHub
+      # Dependabot creates a matching security alert. Check daily so a compatible
+      # patch such as serde_json >=1.0.157 is picked up promptly as a version update.
+      interval: "daily"
     groups:
       security:
         applies-to: security-updates
