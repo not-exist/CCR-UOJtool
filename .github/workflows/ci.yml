@@ -1,14 +1,14 @@
 name: CI
 
-# 唯一 PR 门禁。质量关最便宜、最先跑；下游按平台并行，最后汇总到 gate：
+# 唯一 PR 门禁。质量关最便宜、最先跑；下游按平台并行，最后汇总到 gate；
+# release profile 编译移到 gate 之后，不在门禁汇总里（不阻断 PR 合并）：
 #   quality ─┬─> test (windows / linux) ─┐
-#            ├─> e2e  (windows / linux) ─┤
-#            ├─> build (release profile) ─┼─> gate
+#            ├─> e2e  (windows / linux) ─┼─> gate ─> build (release profile)
 #            └─> audit ───────────────────┘
 # quality 顺带检测是否触碰依赖清单并输出 deps_changed：PR 未改依赖清单时 audit
 # 被计划内 skip（见 gate 的白名单），push / workflow_dispatch 则无条件跑 audit；
 # audit.yml 自身的每周 schedule 独立于本 workflow，照常报警。
-# quality 失败时 test/e2e/build/audit 全部 skipped，只红一个 check（而不是每个平台各红一次）。
+# quality 失败时 test/e2e/audit 全部 skipped，只红一个 check（而不是每个平台各红一次）。
 # branch protection 只勾 `Gate · all checks` 一个 check，以后增删平台不必改保护规则。
 #
 # 与旧版 ci.yml 的差异：编译门禁从「每平台一个 compile job」合并为质量关
@@ -181,9 +181,13 @@ jobs:
         working-directory: src-tauri
 
   # ---- release 档位编译：只验一次（lto + strip + panic=abort 的配置错误只有 release 才暴露）----
+  # 移到 gate 之后：gate（quality/test/e2e/audit）全绿才跑，不纳入门禁汇总，
+  # 因此不影响 PR 合并（branch protection 只勾 Gate · all checks）；
+  # 给 main 推送 / workflow_dispatch 一个「release 档位编得过」的预警，即便它红了也不阻断合入。
   build:
     name: Build · release profile
-    needs: quality
+    needs: gate
+    if: needs.gate.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -230,7 +234,7 @@ jobs:
   # 所有上游 job 的出口。即使上游失败也要运行，才能把失败原因汇总成一条清晰的报错。
   gate:
     name: Gate · all checks
-    needs: [quality, test, e2e, build, audit]
+    needs: [quality, test, e2e, audit]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
