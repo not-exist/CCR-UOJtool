@@ -5,7 +5,10 @@ name: CI
 #            ├─> e2e  (windows / linux) ─┤
 #            ├─> build (release profile) ─┼─> gate
 #            └─> audit ───────────────────┘
-# quality 失败时其余 job 全部 skipped，只红一个 check（而不是每个平台各红一次）。
+# changes（是否触碰依赖清单）与 quality 并行：PR 未改依赖时 audit 被计划内 skip
+# （见 gate 的白名单），push / workflow_dispatch 则无条件跑 audit；
+# audit.yml 自身的每周 schedule 独立于本 workflow，照常报警。
+# quality 失败时 test/e2e/build/audit 全部 skipped，只红一个 check（而不是每个平台各红一次）。
 # branch protection 只勾 `Gate · all checks` 一个 check，以后增删平台不必改保护规则。
 #
 # 与旧版 ci.yml 的差异：编译门禁从「每平台一个 compile job」合并为质量关
@@ -32,6 +35,46 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # ---- 依赖变更检测：决定 PR 是否需要跑 dependency audit ----
+  # 只在 pull_request 时做 diff：对比 PR base 与 merge commit（github.sha）的文件名。
+  # 命中任一依赖清单才让 audit 运行；push（main）/ workflow_dispatch 直接返回 true，
+  # 保证 main 上一定跑。清单覆盖 audit 的三类维度：Rust（Cargo.toml/lock + deny.toml，
+  # cargo-deny）、npm（package.json / package-lock.json，npm audit），以及 GitHub Actions
+  # 本身（workflows / composite actions，dependency-review 会审）。
+  # 有意不含 rust-toolchain.toml：它不改变依赖图（如 Dependabot 的 toolchain 升级 PR）。
+  changes:
+    name: Detect dependency changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      deps_changed: ${{ steps.deps.outputs.deps_changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # 需要 PR base 与 head 的提交对象才能 diff；本仓库不大，全量拉取成本可忽略。
+          fetch-depth: 0
+
+      - id: deps
+        name: Check whether dependency manifests changed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "deps_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed_files="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          echo "$changed_files"
+          if grep -Eq '^(package\.json|package-lock\.json|deny\.toml|src-tauri/Cargo\.(toml|lock)|\.github/workflows/|\.github/actions/)' <<<"$changed_files"; then
+            echo "deps_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deps_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # ---- 质量关：格式、类型、lint、前端构建 ----
   quality:
     name: Quality
@@ -180,10 +223,15 @@ jobs:
       - name: Build (release profile, no bundling)
         run: npm run tauri -- build --no-bundle
 
-  # ---- 依赖审计：PR 生效、每周定时重跑（新 CVE 披露时无需代码改动）----
+  # ---- 依赖审计 ----
+  # PR：仅当 changes 检测到触碰依赖清单才跑，未触碰时计划内 skip（由 gate 白名单放行）；
+  # push（仅 main）/ workflow_dispatch：无条件跑。
   audit:
     name: Dependency audit
-    needs: quality
+    needs: [quality, changes]
+    if: >-
+      github.event_name != 'pull_request' ||
+      needs.changes.outputs.deps_changed == 'true'
     permissions:
       contents: read
       pull-requests: write
@@ -193,7 +241,7 @@ jobs:
   # 所有上游 job 的出口。即使上游失败也要运行，才能把失败原因汇总成一条清晰的报错。
   gate:
     name: Gate · all checks
-    needs: [quality, test, e2e, build, audit]
+    needs: [quality, test, e2e, build, changes, audit]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -204,7 +252,29 @@ jobs:
         run: |
           set -euo pipefail
           echo "$NEEDS"
-          failed="$(jq -r '[to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"] | join(", ")' <<<"$NEEDS")"
+          # audit 的 skipped 有且仅有一种合法情形：PR 未触碰依赖清单时被 changes 计划内跳过
+          # （changes 成功且 deps_changed=false）。其余 skipped（被上游失败连带、changes
+          # 本身失败等）仍按失败处理，避免误跳过被静默放行。
+          failed="$(jq -r '
+            . as $needs
+            | [
+                to_entries[]
+                | select(
+                    if .key == "audit" then
+                      if .value.result == "skipped"
+                         and $needs.changes.result == "success"
+                         and $needs.changes.outputs.deps_changed == "false"
+                      then false
+                      else .value.result != "success"
+                      end
+                    else
+                      .value.result != "success"
+                    end
+                  )
+                | "\(.key)=\(.value.result)"
+              ]
+            | join(", ")
+          ' <<<"$NEEDS")"
           if [ -n "$failed" ]; then
             echo "::error::required jobs did not succeed: $failed"
             exit 1
